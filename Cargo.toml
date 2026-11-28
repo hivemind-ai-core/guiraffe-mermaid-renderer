@@ -1,15 +1,16 @@
 [package]
-name = "mermaid-rs-renderer"
-version = "0.3.1"
+name = "guiraffe-mermaid-renderer"
+version = "0.1.0+mermaid.0.3.1"
 edition = "2024"
 description = "Fast Mermaid diagram renderer in pure Rust - 23 diagram types, 100-1400x faster than mermaid-cli"
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/1jehuang/mermaid-rs-renderer"
-homepage = "https://github.com/1jehuang/mermaid-rs-renderer"
+repository = "https://github.com/hivemind-ai-core/guiraffe-mermaid-renderer"
+homepage = "https://github.com/hivemind-ai-core/guiraffe-mermaid-renderer"
 keywords = ["mermaid", "diagram", "svg", "renderer", "cli"]
 categories = ["command-line-utilities", "visualization"]
 exclude = [
+    "parity/",
     "node_modules/",
     "comparison/",
     "tmp/",
@@ -35,6 +36,9 @@ exclude = [
     "*.png",
     "*.html",
 ]
+
+[lib]
+name = "mermaid_rs_renderer"
 
 [features]
 default = ["cli", "png"]
