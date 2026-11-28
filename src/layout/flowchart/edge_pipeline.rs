@@ -484,6 +484,8 @@ fn repair_flowchart_endpoint_reentries_by_rerouting(
                     },
                 };
                 let route_ctx = RouteContext {
+                    existing_index: None,
+                    obstacle_index: None,
                     from_id: &edge.from,
                     to_id: &edge.to,
                     from: &from,
@@ -918,6 +920,8 @@ fn routed_side_candidate_score(
     ctx: &RoutedSideChoiceContext<'_>,
 ) -> f32 {
     let route_ctx = RouteContext {
+        existing_index: None,
+        obstacle_index: None,
         from_id,
         to_id,
         from,
@@ -1210,6 +1214,8 @@ fn route_points_for_port_candidate(
 ) -> Vec<(f32, f32)> {
     let stub_len = port_stub_length(ctx.config, ctx.from, ctx.to);
     let route_ctx = RouteContext {
+        existing_index: None,
+        obstacle_index: None,
         from_id: &ctx.edge.from,
         to_id: &ctx.edge.to,
         from: ctx.from,
@@ -1822,6 +1828,8 @@ fn optimize_flowchart_routes_globally(
                     .as_ref()
                     .and_then(|(_, obstacle_index)| route_label_obstacles.get(*obstacle_index));
                 let route_ctx = RouteContext {
+                    existing_index: None,
+                    obstacle_index: None,
                     from_id: &edge.from,
                     to_id: &edge.to,
                     from: &from,
@@ -2017,6 +2025,8 @@ fn negotiate_flowchart_route_congestion(
             let avoid_short_tie = has_endpoint_label
                 || max_edge_label_chars >= FLOWCHART_EDGE_LABEL_WRAP_TRIGGER_CHARS;
             let route_ctx = RouteContext {
+                existing_index: None,
+                obstacle_index: None,
                 from_id: &edge.from,
                 to_id: &edge.to,
                 from: &from,
@@ -2136,6 +2146,7 @@ pub(in crate::layout) fn build_routed_edges(ctx: RoutedEdgeBuildContext<'_>) -> 
         stage_metrics,
     } = ctx;
     let obstacles = build_obstacles(nodes, subgraphs, config);
+    let obstacle_index = RoutingObstacleIndex::new(&obstacles);
     let label_obstacles = build_label_obstacles_for_routing(nodes, subgraphs);
     let routing_grid = if config.flowchart.routing.enable_grid_router && !tiny_graph {
         build_routing_grid(&obstacles, config)
@@ -2588,7 +2599,7 @@ pub(in crate::layout) fn build_routed_edges(ctx: RoutedEdgeBuildContext<'_>) -> 
             label_obstacles,
             config,
         );
-    let mut existing_segments: Vec<Segment> = Vec::new();
+    let mut existing_segments = IndexedSegments::default();
     let mut label_anchors: Vec<Option<(f32, f32)>> = vec![None; graph.edges.len()];
     for (_, _, _, idx) in &route_order {
         let edge = &graph.edges[*idx];
@@ -2664,6 +2675,8 @@ pub(in crate::layout) fn build_routed_edges(ctx: RoutedEdgeBuildContext<'_>) -> 
             0.0
         };
         let route_ctx = RouteContext {
+            existing_index: Some(&existing_segments),
+            obstacle_index: Some(&obstacle_index),
             from_id: &edge.from,
             to_id: &edge.to,
             from: &from,
@@ -2706,6 +2719,8 @@ pub(in crate::layout) fn build_routed_edges(ctx: RoutedEdgeBuildContext<'_>) -> 
         );
         if matches!(graph.kind, DiagramKind::Class | DiagramKind::Er) {
             let fast_ctx = RouteContext {
+                existing_index: Some(&existing_segments),
+                obstacle_index: Some(&obstacle_index),
                 from_id: route_ctx.from_id,
                 to_id: route_ctx.to_id,
                 from: route_ctx.from,
@@ -2746,10 +2761,8 @@ pub(in crate::layout) fn build_routed_edges(ctx: RoutedEdgeBuildContext<'_>) -> 
                 route_ctx.preferred_label_id,
             );
             if fast_hits == 0 && fast_label_hits == 0 {
-                let (fast_cross, fast_overlap) =
-                    edge_crossings_with_existing(&fast_points, &existing_segments);
-                let (cur_cross, cur_overlap) =
-                    edge_crossings_with_existing(&points, &existing_segments);
+                let (fast_cross, fast_overlap) = existing_segments.score(&fast_points);
+                let (cur_cross, cur_overlap) = existing_segments.score(&points);
                 if fast_cross < cur_cross
                     || (fast_cross == cur_cross && fast_overlap + 0.25 < cur_overlap)
                 {
@@ -2774,11 +2787,7 @@ pub(in crate::layout) fn build_routed_edges(ctx: RoutedEdgeBuildContext<'_>) -> 
         if let Some(occ) = edge_occupancy.as_mut() {
             occ.add_path(&points);
         }
-        if points.len() >= 2 {
-            for segment in points.windows(2) {
-                existing_segments.push((segment[0], segment[1]));
-            }
-        }
+        existing_segments.push_path(&points);
         routed_points[*idx] = points;
     }
 

@@ -282,10 +282,39 @@ pub(super) fn segment_hits_node_shape_interior(
     b: (f32, f32),
     node: &NodeLayout,
 ) -> bool {
-    let steps = (((b.0 - a.0).hypot(b.1 - a.1) / 4.0).ceil() as usize).max(2);
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    // Use the rounded interpolation endpoints. Every sampled t is in [0, 1],
+    // so the intermediate coordinates stay between these endpoints.
+    let sample_end = (a.0 + dx, a.1 + dy);
+    let px = node.x;
+    let py = node.y;
+    let right = px + node.width;
+    let bottom = py + node.height;
+    let (left, top, right, bottom) =
+        if matches!(node.shape, NodeShape::Circle | NodeShape::DoubleCircle) {
+            let (cx, cy) = node_center(node);
+            // Circle containment uses a minimum radius of one logical pixel.
+            (
+                px.min(cx - 1.0),
+                py.min(cy - 1.0),
+                right.max(cx + 1.0),
+                bottom.max(cy + 1.0),
+            )
+        } else {
+            (px, py, right, bottom)
+        };
+    if a.0.max(sample_end.0) < left
+        || a.0.min(sample_end.0) > right
+        || a.1.max(sample_end.1) < top
+        || a.1.min(sample_end.1) > bottom
+    {
+        return false;
+    }
+
+    let steps = ((dx.hypot(dy) / 4.0).ceil() as usize).max(2);
     (1..steps).any(|i| {
         let t = i as f32 / steps as f32;
-        point_inside_node_shape_strict(node, (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t))
+        point_inside_node_shape_strict(node, (a.0 + dx * t, a.1 + dy * t))
     })
 }
 

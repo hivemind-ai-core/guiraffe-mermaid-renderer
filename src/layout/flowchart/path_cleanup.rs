@@ -10,24 +10,10 @@ use super::super::geometry::{
     source_exits_outward, target_enters_from_outside,
 };
 use super::super::routing::{
-    Obstacle, Segment, collinear_overlap_length, compress_path, edge_crossings_with_existing,
+    IndexedSegments, Obstacle, Segment, compress_path, edge_crossings_with_existing,
     path_bend_count, path_length, segment_intersects_rect,
 };
 use super::super::types::SubgraphLayout;
-
-fn flowchart_path_overlap_with_prior(path: &[(f32, f32)], prior: &[Vec<(f32, f32)>]) -> f32 {
-    let mut overlap = 0.0f32;
-    for segment in path.windows(2) {
-        let a1 = segment[0];
-        let a2 = segment[1];
-        for other in prior {
-            for other_segment in other.windows(2) {
-                overlap += collinear_overlap_length(a1, a2, other_segment[0], other_segment[1]);
-            }
-        }
-    }
-    overlap
-}
 
 fn append_path_segments(path: &[(f32, f32)], segments: &mut Vec<Segment>) {
     if path.len() < 2 {
@@ -85,7 +71,7 @@ fn perimeter_route_candidates(
 fn reduce_crossing_sweep(
     order: &[usize],
     graph: &Graph,
-    nodes: &BTreeMap<String, NodeLayout>,
+    nodes: &IndexedNodes<'_>,
     routed_points: &mut [Vec<(f32, f32)>],
     deltas: &[f32],
     use_perimeter_candidates: bool,
@@ -95,7 +81,7 @@ fn reduce_crossing_sweep(
     outer_bottom: f32,
 ) -> bool {
     let mut changed = false;
-    let mut existing_segments: Vec<Segment> = Vec::new();
+    let mut existing_segments = IndexedSegments::default();
     const MAX_LEN_RATIO_HARD: f32 = 2.8;
     const MAX_LEN_RATIO_NO_GAIN: f32 = 1.12;
     const MAX_LEN_RATIO_ONE_GAIN: f32 = 1.8;
@@ -103,15 +89,14 @@ fn reduce_crossing_sweep(
 
     for &idx in order {
         if routed_points[idx].len() < 2 {
-            append_path_segments(&routed_points[idx], &mut existing_segments);
+            existing_segments.push_path(&routed_points[idx]);
             continue;
         }
         let from_id = graph.edges[idx].from.as_str();
         let to_id = graph.edges[idx].to.as_str();
-        let (baseline_cross, baseline_overlap) =
-            edge_crossings_with_existing(&routed_points[idx], &existing_segments);
+        let (baseline_cross, baseline_overlap) = existing_segments.score(&routed_points[idx]);
         if baseline_cross == 0 {
-            append_path_segments(&routed_points[idx], &mut existing_segments);
+            existing_segments.push_path(&routed_points[idx]);
             continue;
         }
 
@@ -127,15 +112,12 @@ fn reduce_crossing_sweep(
                 else {
                     continue;
                 };
-                if flowchart_path_hits_non_endpoint_nodes(&candidate, from_id, to_id, nodes) {
-                    continue;
-                }
-                let (crossings, overlap) =
-                    edge_crossings_with_existing(&candidate, &existing_segments);
                 let len = path_length(&candidate);
-                if len > baseline_len * MAX_LEN_RATIO_HARD {
+                if len > baseline_len * MAX_LEN_RATIO_HARD || nodes.hits(&candidate, from_id, to_id)
+                {
                     continue;
                 }
+                let (crossings, overlap) = existing_segments.score(&candidate);
                 if crossings < best_cross
                     || (crossings == best_cross && overlap + 0.05 < best_overlap)
                     || (crossings == best_cross
@@ -163,15 +145,12 @@ fn reduce_crossing_sweep(
                 outer_bottom,
             ) {
                 let candidate = compress_path(&candidate);
-                if flowchart_path_hits_non_endpoint_nodes(&candidate, from_id, to_id, nodes) {
-                    continue;
-                }
-                let (crossings, overlap) =
-                    edge_crossings_with_existing(&candidate, &existing_segments);
                 let len = path_length(&candidate);
-                if len > baseline_len * MAX_LEN_RATIO_HARD {
+                if len > baseline_len * MAX_LEN_RATIO_HARD || nodes.hits(&candidate, from_id, to_id)
+                {
                     continue;
                 }
+                let (crossings, overlap) = existing_segments.score(&candidate);
                 let crossing_gain = baseline_cross.saturating_sub(crossings);
                 let max_ratio = if crossing_gain >= 2 {
                     MAX_LEN_RATIO_MULTI_GAIN
@@ -210,13 +189,13 @@ fn reduce_crossing_sweep(
             || (best_cross == baseline_cross && best_overlap + 0.05 < baseline_overlap)
         {
             if !allow_apply {
-                append_path_segments(&routed_points[idx], &mut existing_segments);
+                existing_segments.push_path(&routed_points[idx]);
                 continue;
             }
             routed_points[idx] = best_points;
             changed = true;
         }
-        append_path_segments(&routed_points[idx], &mut existing_segments);
+        existing_segments.push_path(&routed_points[idx]);
     }
 
     changed
@@ -276,11 +255,12 @@ pub(in crate::layout) fn reduce_orthogonal_path_crossings(
     let forward: Vec<usize> = (0..routed_points.len()).collect();
     let reverse: Vec<usize> = (0..routed_points.len()).rev().collect();
 
+    let indexed_nodes = IndexedNodes::new(nodes);
     for _ in 0..3 {
         let mut changed = reduce_crossing_sweep(
             &forward,
             graph,
-            nodes,
+            &indexed_nodes,
             routed_points,
             &deltas,
             use_perimeter_candidates,
@@ -292,7 +272,7 @@ pub(in crate::layout) fn reduce_orthogonal_path_crossings(
         changed |= reduce_crossing_sweep(
             &reverse,
             graph,
-            nodes,
+            &indexed_nodes,
             routed_points,
             &deltas,
             use_perimeter_candidates,
@@ -304,6 +284,55 @@ pub(in crate::layout) fn reduce_orthogonal_path_crossings(
         if !changed {
             break;
         }
+    }
+}
+
+struct IndexedNodes<'a> {
+    nodes: Vec<&'a NodeLayout>,
+    index: super::super::spatial::SpatialIndex,
+}
+
+impl<'a> IndexedNodes<'a> {
+    fn new(nodes: &'a BTreeMap<String, NodeLayout>) -> Self {
+        let mut index = super::super::spatial::SpatialIndex::default();
+        let nodes = nodes
+            .values()
+            .filter(|node| !node.hidden && node.anchor_subgraph.is_none())
+            .inspect(|node| {
+                index.push(Some((
+                    node.x,
+                    node.y,
+                    node.x + node.width,
+                    node.y + node.height,
+                )));
+            })
+            .collect();
+        Self { nodes, index }
+    }
+
+    fn hits(&self, path: &[(f32, f32)], from: &str, to: &str) -> bool {
+        use super::super::{geometry::segment_intersects_rect_bounds, spatial::segment_bounds};
+
+        let mut candidates = Vec::new();
+        for segment in path.windows(2) {
+            let (a, b) = (segment[0], segment[1]);
+            self.index
+                .query(Some(segment_bounds(a, b, 0.0)), &mut candidates);
+            for &i in &candidates {
+                let node = self.nodes[i];
+                if node.id != from
+                    && node.id != to
+                    && segment_intersects_rect_bounds(
+                        a,
+                        b,
+                        (node.x, node.y, node.width, node.height),
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -324,15 +353,11 @@ pub(in crate::layout) fn flowchart_path_hits_non_endpoint_nodes(
             {
                 continue;
             }
-            let obstacle = Obstacle {
-                id: node.id.clone(),
-                x: node.x,
-                y: node.y,
-                width: node.width,
-                height: node.height,
-                members: None,
-            };
-            if segment_intersects_rect(a, b, &obstacle) {
+            if super::super::geometry::segment_intersects_rect_bounds(
+                a,
+                b,
+                (node.x, node.y, node.width, node.height),
+            ) {
                 return true;
             }
         }
@@ -1128,16 +1153,18 @@ pub(in crate::layout) fn deoverlap_flowchart_paths(
     ];
     let min_segment_len = (base_delta * 1.2).max(6.0);
 
+    let nodes = IndexedNodes::new(nodes);
     for _ in 0..4 {
         let mut changed = false;
+        let mut prior = IndexedSegments::default();
         for idx in 1..routed_points.len() {
+            prior.push_path(&routed_points[idx - 1]);
             if routed_points[idx].len() < 2 {
                 continue;
             }
             let from_id = graph.edges[idx].from.as_str();
             let to_id = graph.edges[idx].to.as_str();
-            let baseline =
-                flowchart_path_overlap_with_prior(&routed_points[idx], &routed_points[..idx]);
+            let baseline = prior.overlap(&routed_points[idx]);
             if baseline < overlap_threshold {
                 continue;
             }
@@ -1163,11 +1190,10 @@ pub(in crate::layout) fn deoverlap_flowchart_paths(
                     else {
                         continue;
                     };
-                    if flowchart_path_hits_non_endpoint_nodes(&candidate, from_id, to_id, nodes) {
+                    if nodes.hits(&candidate, from_id, to_id) {
                         continue;
                     }
-                    let overlap =
-                        flowchart_path_overlap_with_prior(&candidate, &routed_points[..idx]);
+                    let overlap = prior.overlap(&candidate);
                     if overlap + 0.03 < best_overlap {
                         best_overlap = overlap;
                         best_points = candidate;

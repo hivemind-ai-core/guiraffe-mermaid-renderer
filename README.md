@@ -498,3 +498,17 @@ Release process: see [docs/release.md](https://github.com/1jehuang/mermaid-rs-re
 ## License
 
 MIT
+
+## GUIraffe vendor patch
+
+This copy comes from crates.io release 0.3.1 (upstream commit
+`2f993bd79a55235eb59a34d807852276ba25bea7`) and retains the upstream MIT license.
+The patch indexes node obstacles for initial route scoring and indexes nodes and
+accepted edge segments during crossing reduction and deoverlap. The exact
+predicates and floating-point scoring order are retained. The grid is local to
+layout. Each entry contributes at most 128 cell references, with a single
+fallback reference for longer or unclassified entries.
+
+From the GUIraffe checkout, run
+`vendor/mermaid-rs-renderer/parity/run.sh --soak` to compare against the published
+release on the packaged fixtures, showcase and 500-node workload.

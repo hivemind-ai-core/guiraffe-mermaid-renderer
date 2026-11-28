@@ -209,6 +209,7 @@ pub fn render_svg_with_dimensions(
     config: &LayoutConfig,
     dimensions: Option<(f32, f32)>,
 ) -> String {
+) -> String {
     let mut svg = String::new();
     let state_font_size = if layout.kind == crate::ir::DiagramKind::State {
         theme.font_size * 0.85
