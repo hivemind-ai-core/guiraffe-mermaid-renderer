@@ -18,6 +18,7 @@ mod ranking;
 mod routing;
 mod sankey;
 mod sequence;
+mod spatial;
 mod subgraphs;
 mod text;
 mod timeline;
@@ -2826,6 +2827,8 @@ flowchart LR
         let obstacles: Vec<Obstacle> = Vec::new();
         let label_obstacles: Vec<Obstacle> = Vec::new();
         let ctx = RouteContext {
+            existing_index: None,
+            obstacle_index: None,
             from_id: &from.id,
             to_id: &to.id,
             from: &from,
@@ -2875,6 +2878,8 @@ flowchart LR
         let obstacles: Vec<Obstacle> = Vec::new();
         let label_obstacles: Vec<Obstacle> = Vec::new();
         let ctx = RouteContext {
+            existing_index: None,
+            obstacle_index: None,
             from_id: &from.id,
             to_id: &to.id,
             from: &from,
@@ -2924,6 +2929,8 @@ flowchart LR
         let label_obstacles: Vec<Obstacle> = Vec::new();
         let grid = build_routing_grid(&obstacles, &config).expect("routing grid");
         let ctx = RouteContext {
+            existing_index: None,
+            obstacle_index: None,
             from_id: &from.id,
             to_id: &to.id,
             from: &from,
@@ -2998,6 +3005,8 @@ flowchart LR
         let label_obstacles: Vec<Obstacle> = Vec::new();
         let preferred = (120.0, 84.0);
         let ctx = RouteContext {
+            existing_index: None,
+            obstacle_index: None,
             from_id: &from.id,
             to_id: &to.id,
             from: &from,
@@ -3049,6 +3058,8 @@ flowchart LR
         }];
         let clearance = 10.0;
         let ctx = RouteContext {
+            existing_index: None,
+            obstacle_index: None,
             from_id: &from.id,
             to_id: &to.id,
             from: &from,

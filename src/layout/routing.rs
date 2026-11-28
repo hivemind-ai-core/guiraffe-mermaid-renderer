@@ -414,6 +414,8 @@ pub(super) fn edge_sides_balanced(
 }
 
 pub(super) struct RouteContext<'a> {
+    pub existing_index: Option<&'a IndexedSegments>,
+    pub obstacle_index: Option<&'a RoutingObstacleIndex>,
     pub(super) from_id: &'a str,
     pub(super) to_id: &'a str,
     pub(super) from: &'a NodeLayout,
@@ -1336,16 +1338,22 @@ fn push_route_candidate(
     if points.len() < 2 || !path_coords_reasonable(&points) {
         return;
     }
-    let hard_hits = path_obstacle_intersections(&points, ctx.obstacles, ctx.from_id, ctx.to_id);
+    let (hard_hits, soft_hits) = if let Some(index) = ctx.obstacle_index {
+        index.score(&points, ctx.obstacles, ctx.from_id, ctx.to_id)
+    } else {
+        (
+            path_obstacle_intersections(&points, ctx.obstacles, ctx.from_id, ctx.to_id),
+            path_obstacle_near_intersections(
+                &points,
+                ctx.obstacles,
+                ctx.from_id,
+                ctx.to_id,
+                ROUTE_SOFT_NODE_CLEARANCE,
+            ),
+        )
+    };
     let endpoint_hits = path_endpoint_intrusions(&points, ctx);
     let hard_route_hits = hard_hits.saturating_add(endpoint_hits);
-    let soft_hits = path_obstacle_near_intersections(
-        &points,
-        ctx.obstacles,
-        ctx.from_id,
-        ctx.to_id,
-        ROUTE_SOFT_NODE_CLEARANCE,
-    );
     let hits = hard_hits
         .saturating_mul(4)
         .saturating_add(endpoint_hits.saturating_mul(16))
@@ -1364,15 +1372,19 @@ fn push_route_candidate(
         .preferred_label_center
         .map(|center| polyline_point_distance(&points, center))
         .unwrap_or(0.0);
-    let (cross, mut overlap) = if use_existing {
-        edge_crossings_with_existing(&points, existing_segments)
-    } else {
+    let (cross, overlap) = if !use_existing {
         (0, 0.0)
-    };
-    if use_existing {
-        overlap +=
+    } else if let Some(index) = ctx.existing_index
+        && std::ptr::eq(index.as_slice(), existing_segments)
+    {
+        let (cross, overlap) = index.score(&points);
+        (cross, overlap + index.proximity_penalty(&points))
+    } else {
+        let (cross, overlap) = edge_crossings_with_existing(&points, existing_segments);
+        let penalty =
             path_existing_proximity_penalty(&points, existing_segments, ROUTE_SOFT_EDGE_CLEARANCE);
-    }
+        (cross, overlap + penalty)
+    };
     let bends = path_bend_count(&points);
     let len = path_length(&points);
     candidates.push(RouteCandidate {
@@ -2350,6 +2362,69 @@ pub(super) fn route_edge_with_avoidance(
     endpoints.finish(ctx, best.points)
 }
 
+pub(super) struct RoutingObstacleIndex(super::spatial::SpatialIndex);
+
+impl RoutingObstacleIndex {
+    pub(super) fn new(obstacles: &[Obstacle]) -> Self {
+        let mut index = super::spatial::SpatialIndex::default();
+        for obstacle in obstacles {
+            let (x, y, width, height) = soft_obstacle_bounds(obstacle);
+            index.push(Some((x, y, x + width, y + height)));
+        }
+        Self(index)
+    }
+
+    fn score(
+        &self,
+        points: &[(f32, f32)],
+        obstacles: &[Obstacle],
+        from_id: &str,
+        to_id: &str,
+    ) -> (usize, usize) {
+        let mut hard_hits = 0;
+        let mut soft_hits = 0;
+        let mut candidates = Vec::new();
+        for segment in points.windows(2) {
+            let (a, b) = (segment[0], segment[1]);
+            self.0.query(
+                Some(super::spatial::segment_bounds(a, b, 0.0)),
+                &mut candidates,
+            );
+            for &i in &candidates {
+                let obstacle = &obstacles[i];
+                if obstacle.id == from_id || obstacle.id == to_id {
+                    continue;
+                }
+                if let Some(members) = &obstacle.members
+                    && (members.contains(from_id) || members.contains(to_id))
+                {
+                    continue;
+                }
+                if segment_intersects_rect(a, b, obstacle) {
+                    hard_hits += 1;
+                } else if super::geometry::segment_intersects_rect_bounds(
+                    a,
+                    b,
+                    soft_obstacle_bounds(obstacle),
+                ) {
+                    soft_hits += 1;
+                }
+            }
+        }
+        (hard_hits, soft_hits)
+    }
+}
+
+fn soft_obstacle_bounds(obstacle: &Obstacle) -> (f32, f32, f32, f32) {
+    let pad = ROUTE_SOFT_NODE_CLEARANCE;
+    (
+        obstacle.x - pad,
+        obstacle.y - pad,
+        obstacle.width + 2.0 * pad,
+        obstacle.height + 2.0 * pad,
+    )
+}
+
 pub(super) fn path_obstacle_intersections(
     points: &[(f32, f32)],
     obstacles: &[Obstacle],
@@ -2758,24 +2833,99 @@ pub(super) fn edge_crossings_with_existing(
     points: &[(f32, f32)],
     existing: &[Segment],
 ) -> (usize, f32) {
+    edge_crossings::<true>(points, existing, None)
+}
+
+#[derive(Default)]
+pub(super) struct IndexedSegments {
+    segments: Vec<Segment>,
+    index: super::spatial::SpatialIndex,
+}
+
+impl IndexedSegments {
+    pub(super) fn push_path(&mut self, points: &[(f32, f32)]) {
+        for segment in points.windows(2) {
+            let (a, b) = (segment[0], segment[1]);
+            self.index.push(crossing_bounds(a, b));
+            self.segments.push((a, b));
+        }
+    }
+
+    pub(super) fn as_slice(&self) -> &[Segment] {
+        &self.segments
+    }
+
+    fn proximity_penalty(&self, points: &[(f32, f32)]) -> f32 {
+        let clearance = ROUTE_SOFT_EDGE_CLEARANCE;
+        let mut penalty = 0.0;
+        let mut candidates = Vec::new();
+        for segment in points.windows(2) {
+            let (a, b) = (segment[0], segment[1]);
+            let bounds = super::spatial::segment_bounds(a, b, clearance + 0.002);
+            self.index.query(Some(bounds), &mut candidates);
+            for &i in &candidates {
+                let (c, d) = self.segments[i];
+                let dist = segment_to_segment_distance(a, b, c, d);
+                if dist < clearance {
+                    penalty += (clearance - dist) / clearance;
+                }
+            }
+        }
+        penalty
+    }
+
+    pub(super) fn score(&self, points: &[(f32, f32)]) -> (usize, f32) {
+        edge_crossings::<true>(points, &self.segments, Some(&self.index))
+    }
+
+    pub(super) fn overlap(&self, points: &[(f32, f32)]) -> f32 {
+        edge_crossings::<false>(points, &self.segments, Some(&self.index)).1
+    }
+}
+
+// A near-collinear diagonal can contribute projected overlap even with
+// disjoint bounds. Keep the full predicate for non-orthogonal segments.
+fn crossing_bounds(a: (f32, f32), b: (f32, f32)) -> Option<super::spatial::Bounds> {
+    let length = (a.0 - b.0).abs() + (a.1 - b.1).abs();
+    ((a.0 == b.0 || a.1 == b.1) && length >= 0.001)
+        .then(|| super::spatial::segment_bounds(a, b, 0.002))
+}
+
+fn edge_crossings<const COUNT_CROSSINGS: bool>(
+    points: &[(f32, f32)],
+    existing: &[Segment],
+    index: Option<&super::spatial::SpatialIndex>,
+) -> (usize, f32) {
     if points.len() < 2 || existing.is_empty() {
         return (0, 0.0);
     }
     let mut crossings = 0usize;
     let mut overlap = 0.0f32;
+    let mut candidates = Vec::new();
     for segment in points.windows(2) {
         let a1 = segment[0];
         let a2 = segment[1];
-        for &(b1, b2) in existing {
-            if (a1.0 - b1.0).abs() < 1e-6 && (a1.1 - b1.1).abs() < 1e-6
-                || (a1.0 - b2.0).abs() < 1e-6 && (a1.1 - b2.1).abs() < 1e-6
-                || (a2.0 - b1.0).abs() < 1e-6 && (a2.1 - b1.1).abs() < 1e-6
-                || (a2.0 - b2.0).abs() < 1e-6 && (a2.1 - b2.1).abs() < 1e-6
+        if let Some(index) = index {
+            index.query(crossing_bounds(a1, a2), &mut candidates);
+        }
+        let mut candidate_indices = candidates.iter().copied();
+        let mut all_indices = 0..existing.len();
+        while let Some(i) = if index.is_some() {
+            candidate_indices.next()
+        } else {
+            all_indices.next()
+        } {
+            let (b1, b2) = existing[i];
+            if COUNT_CROSSINGS
+                && ((a1.0 - b1.0).abs() < 1e-6 && (a1.1 - b1.1).abs() < 1e-6
+                    || (a1.0 - b2.0).abs() < 1e-6 && (a1.1 - b2.1).abs() < 1e-6
+                    || (a2.0 - b1.0).abs() < 1e-6 && (a2.1 - b1.1).abs() < 1e-6
+                    || (a2.0 - b2.0).abs() < 1e-6 && (a2.1 - b2.1).abs() < 1e-6)
             {
                 continue;
             }
             overlap += collinear_overlap_length(a1, a2, b1, b2);
-            if segments_intersect(a1, a2, b1, b2) {
+            if COUNT_CROSSINGS && segments_intersect(a1, a2, b1, b2) {
                 crossings += 1;
             }
         }
@@ -2834,6 +2984,8 @@ mod tests {
         let from = node("a", 150_000.0, 0.0, 60.0, 40.0);
         let to = node("b", 150_300.0, 0.0, 60.0, 40.0);
         let ctx = RouteContext {
+            existing_index: None,
+            obstacle_index: None,
             from_id: "a",
             to_id: "b",
             from: &from,
@@ -2888,6 +3040,8 @@ mod tests {
         let to = node("b", 300.0, 0.0, 60.0, 40.0);
         let obstacles = vec![obstacle("blocker", 90.0, -400.0, 180.0, 800.0)];
         let ctx = RouteContext {
+            existing_index: None,
+            obstacle_index: None,
             from_id: "a",
             to_id: "b",
             from: &from,
@@ -2949,6 +3103,8 @@ mod tests {
         let from = node("a", 0.0, 0.0, 60.0, 40.0);
         let to = node("b", 300.0, 0.0, 60.0, 40.0);
         let ctx = RouteContext {
+            existing_index: None,
+            obstacle_index: None,
             from_id: "a",
             to_id: "b",
             from: &from,
